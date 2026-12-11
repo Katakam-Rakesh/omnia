@@ -68,6 +68,11 @@ def parse_marker(content: str) -> tuple[str, str]:
 
 def marker_path(mount_path: str, node_ip: str) -> str:
     """Return where the OIM sees one node's persisted marker file."""
+    # New location: <mount_path>/.cluster_initialized_<node_ip>
+    new_path = os.path.join(mount_path, f"{MARKER_NAME}_{node_ip}")
+    if os.path.isfile(new_path):
+        return new_path
+    # Legacy location: <mount_path>/<node_ip>/kubernetes/.cluster_initialized
     return os.path.join(mount_path, node_ip, MARKER_DIRECTORY, MARKER_NAME)
 
 
