@@ -22,7 +22,7 @@
 # See HA_JOIN_ARCHITECTURE_DESIGN.md for the full design rationale.
 
 # -------------------------------------------------------------------------
-# Step 1: Resolve environment (paths, omnia_config)
+# Step 1: Resolve environment (paths, omnia_config, storage_config)
 # -------------------------------------------------------------------------
 - name: Resolve project paths
   ansible.builtin.set_fact:
@@ -41,6 +41,8 @@
       {{ omnia_config_path | default('', true) | ternary(
            omnia_config_path,
            _tr_omnia_data_path ~ '/orchestrator/input/' ~ _tr_project_name ~ '/omnia_config.yml') }}
+    _tr_storage_config_path: >-
+      {{ _tr_omnia_data_path ~ '/orchestrator/input/' ~ _tr_project_name ~ '/storage_config.yml' }}
 
 - name: Validate PXE mapping file exists
   ansible.builtin.stat:
@@ -59,6 +61,44 @@
     file: "{{ _tr_omnia_config_path }}"
     name: _tr_omnia_config
   ignore_errors: false
+
+# Resolve k8s_client_mount_path dynamically from storage_config.yml,
+# exactly as the orchestrator does in create_k8s_config_nfs.yml:
+#   nfs_storage_name from omnia_config -> lookup mount_point in storage_config
+- name: Check if storage_config.yml exists
+  ansible.builtin.stat:
+    path: "{{ _tr_storage_config_path }}"
+  register: _tr_storage_config_stat
+
+- name: Read storage_config.yml
+  ansible.builtin.include_vars:
+    file: "{{ _tr_storage_config_path }}"
+    name: _tr_storage_config
+  when: _tr_storage_config_stat.stat.exists
+
+- name: Resolve nfs_storage_name from omnia_config
+  ansible.builtin.set_fact:
+    _tr_nfs_storage_name: >-
+      {{ (_tr_omnia_config.service_k8s_cluster | default([]) | first | default({})).nfs_storage_name
+         | default('nfs_k8s') }}
+
+- name: Resolve k8s_client_mount_path from storage_config
+  ansible.builtin.set_fact:
+    k8s_client_mount_path: >-
+      {{ (_tr_storage_config.mounts | default([])
+          | selectattr('name', 'equalto', _tr_nfs_storage_name | trim)
+          | list | first | default({})).mount_point
+         | default(k8s_client_mount_path_fallback) }}
+  when: _tr_storage_config_stat.stat.exists
+
+- name: Use fallback k8s_client_mount_path when storage_config is absent
+  ansible.builtin.set_fact:
+    k8s_client_mount_path: "{{ k8s_client_mount_path_fallback }}"
+  when: not _tr_storage_config_stat.stat.exists
+
+- name: Display resolved NFS mount path
+  ansible.builtin.debug:
+    msg: "k8s_client_mount_path: {{ k8s_client_mount_path }}"
 
 - name: Resolve bootstrap token TTL
   ansible.builtin.set_fact:
@@ -111,7 +151,7 @@
     _tr_additional_cp_ips: "{{ _tr_all_cp_ips[1:] }}"
 
 # -------------------------------------------------------------------------
-# Step 3: Select a healthy control plane (CP failover)
+# Step 3: Select a healthy control plane (two-stage CP failover)
 # -------------------------------------------------------------------------
 # A CP is "healthy" only when BOTH conditions are met:
 #   1. SSH reachable (port 22)
@@ -143,14 +183,26 @@
          | list }}
   when: k8s_control_plane_ip | default('') | length == 0
 
+# Register SSH-reachable CPs as dynamic hosts for Ansible native delegation
+- name: Register SSH-reachable CPs as dynamic hosts
+  ansible.builtin.add_host:
+    name: "k8s_cp_{{ item | replace('.', '_') }}"
+    ansible_host: "{{ item }}"
+    ansible_user: root
+    ansible_port: 22
+    ansible_ssh_private_key_file: "{{ k8s_cp_ssh_key }}"
+    ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+    groups: k8s_token_refresh_cps
+  loop: "{{ _tr_ssh_reachable_cps | default([]) }}"
+  when:
+    - k8s_control_plane_ip | default('') | length == 0
+    - _tr_ssh_reachable_cps | default([]) | length > 0
+
 # Stage 2: kube-apiserver health check on each SSH-reachable CP
 - name: Check kube-apiserver health on SSH-reachable CPs
   ansible.builtin.command:
-    cmd: >-
-      ssh -i {{ k8s_cp_ssh_key }} -o StrictHostKeyChecking=no
-      -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5
-      root@{{ item }}
-      "kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw /readyz"
+    cmd: "kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw /readyz"
+  delegate_to: "k8s_cp_{{ item | replace('.', '_') }}"
   loop: "{{ _tr_ssh_reachable_cps | default([]) }}"
   register: _tr_api_health
   changed_when: false
@@ -206,6 +258,8 @@
     ansible_host: "{{ _tr_active_cp_ip }}"
     ansible_user: root
     ansible_port: 22
+    ansible_ssh_private_key_file: "{{ k8s_cp_ssh_key }}"
+    ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
 
 # -------------------------------------------------------------------------
 # Step 4: Discover all target candidate IPs
@@ -452,6 +506,7 @@
       Distributed to: {{ _tr_distribution_cps | length }} additional CP(s)
       Token TTL: {{ _tr_token_ttl }}
       API endpoint: {{ _tr_api_endpoint }} ({{ 'haproxy' if _tr_haproxy_mode else 'vip' }})
+      NFS mount: {{ k8s_client_mount_path }}
       Join files: {{ k8s_join_base }}/<node_ip>/join.yaml
 
       Next steps:

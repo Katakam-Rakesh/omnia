@@ -32,35 +32,61 @@
       Skipping join file distribution to this node.
   when: _tr_dist_probe.failed | default(false)
 
+# Register target CP as dynamic host for Ansible native delegation
+- name: "Register {{ _tr_dist_cp_ip }} as dynamic host for distribution"
+  ansible.builtin.add_host:
+    name: "k8s_dist_cp_{{ _tr_dist_cp_ip | replace('.', '_') }}"
+    ansible_host: "{{ _tr_dist_cp_ip }}"
+    ansible_user: root
+    ansible_port: 22
+    ansible_ssh_private_key_file: "{{ k8s_cp_ssh_key }}"
+    ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+  when: not (_tr_dist_probe.failed | default(false))
+
 - name: "Distribute join files to {{ _tr_dist_cp_ip }}"
   when: not (_tr_dist_probe.failed | default(false))
   block:
     - name: "Create join base directory on {{ _tr_dist_cp_ip }}"
-      ansible.builtin.command:
-        cmd: >-
-          ssh -i {{ k8s_cp_ssh_key }}
-          -o StrictHostKeyChecking=no
-          -o UserKnownHostsFile=/dev/null
-          -o ConnectTimeout={{ k8s_cp_ssh_timeout }}
-          root@{{ _tr_dist_cp_ip }}
-          "mkdir -p {{ k8s_join_base }} && chmod 0700 {{ k8s_join_base }}"
-      delegate_to: k8s_active_cp
-      changed_when: true
+      ansible.builtin.file:
+        path: "{{ k8s_join_base }}"
+        state: directory
+        mode: "0700"
+        owner: root
+        group: root
+      delegate_to: "k8s_dist_cp_{{ _tr_dist_cp_ip | replace('.', '_') }}"
 
-    - name: "Copy join files to {{ _tr_dist_cp_ip }}"
-      ansible.builtin.command:
-        cmd: >-
-          scp -i {{ k8s_cp_ssh_key }}
-          -o StrictHostKeyChecking=no
-          -o UserKnownHostsFile=/dev/null
-          -o ConnectTimeout={{ k8s_cp_ssh_timeout }}
-          -r {{ k8s_join_base }}/{{ item }}/
-          root@{{ _tr_dist_cp_ip }}:{{ k8s_join_base }}/{{ item }}/
+    - name: "Create per-node join directories on {{ _tr_dist_cp_ip }}"
+      ansible.builtin.file:
+        path: "{{ k8s_join_base }}/{{ item }}"
+        state: directory
+        mode: "0700"
+        owner: root
+        group: root
+      delegate_to: "k8s_dist_cp_{{ _tr_dist_cp_ip | replace('.', '_') }}"
+      loop: "{{ _tr_target_list }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: "Read join files from active CP"
+      ansible.builtin.slurp:
+        src: "{{ k8s_join_base }}/{{ item }}/join.yaml"
       delegate_to: k8s_active_cp
       loop: "{{ _tr_target_list }}"
       loop_control:
         label: "{{ item }}"
-      changed_when: true
+      register: _tr_join_file_contents
+
+    - name: "Write join files to {{ _tr_dist_cp_ip }}"
+      ansible.builtin.copy:
+        content: "{{ item.content | b64decode }}"
+        dest: "{{ k8s_join_base }}/{{ item.item }}/join.yaml"
+        mode: "0600"
+        owner: root
+        group: root
+      delegate_to: "k8s_dist_cp_{{ _tr_dist_cp_ip | replace('.', '_') }}"
+      loop: "{{ _tr_join_file_contents.results }}"
+      loop_control:
+        label: "{{ item.item }}"
 
     - name: "Join files distributed to {{ _tr_dist_cp_ip }}"
       ansible.builtin.debug:

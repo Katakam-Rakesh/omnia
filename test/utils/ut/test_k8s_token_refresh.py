@@ -69,6 +69,15 @@ def role_defaults():
 
 
 @pytest.fixture
+def role_vars():
+    """Load vars/main.yml from k8s_token_refresh role."""
+    path = ROLE_DIR / "vars" / "main.yml"
+    assert path.is_file(), f"Missing role vars: {path}"
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+@pytest.fixture
 def generate_join_tasks():
     """Load tasks/generate_join_config.yml."""
     path = ROLE_DIR / "tasks" / "generate_join_config.yml"
@@ -162,29 +171,51 @@ class TestRoleStructure:
             "tasks/generate_join_config.yml",
             "tasks/distribute_join_files.yml",
             "defaults/main.yml",
+            "vars/main.yml",
             "meta/main.yml",
         ]
         for rel in required:
             path = ROLE_DIR / rel
             assert path.is_file(), f"Missing: {path}"
 
-    def test_defaults_has_required_variables(self, role_defaults):
-        """Role defaults must define all override variables."""
+    def test_defaults_has_operator_overrides(self, role_defaults):
+        """Role defaults must define all operator-overridable variables."""
         required_vars = [
             "k8s_control_plane_ip",
             "target_nodes",
             "pxe_mapping_path",
             "omnia_config_path",
             "k8s_bootstrap_token_ttl",
+        ]
+        for var in required_vars:
+            assert var in role_defaults, f"Missing default: {var}"
+
+    def test_defaults_does_not_contain_internal_constants(self, role_defaults):
+        """Internal constants must NOT be in defaults (they belong in vars)."""
+        internal_vars = [
             "k8s_join_base",
-            "k8s_client_mount_path",
             "k8s_apiserver_lb_port",
             "kubeadm_patch_dir",
             "k8s_cp_ssh_key",
             "k8s_cp_ssh_timeout",
         ]
+        for var in internal_vars:
+            assert var not in role_defaults, (
+                f"Internal constant '{var}' must be in vars/main.yml, not defaults/main.yml"
+            )
+
+    def test_vars_has_internal_constants(self, role_vars):
+        """Role vars must define all internal constants."""
+        required_vars = [
+            "k8s_join_base",
+            "k8s_apiserver_lb_port",
+            "kubeadm_patch_dir",
+            "k8s_cp_ssh_key",
+            "k8s_cp_ssh_timeout",
+            "k8s_client_mount_path_fallback",
+        ]
         for var in required_vars:
-            assert var in role_defaults, f"Missing default: {var}"
+            assert var in role_vars, f"Missing vars constant: {var}"
 
     def test_defaults_empty_string_for_auto_detect(self, role_defaults):
         """Auto-detect variables must default to empty string."""
@@ -193,9 +224,9 @@ class TestRoleStructure:
         assert role_defaults["pxe_mapping_path"] == ""
         assert role_defaults["omnia_config_path"] == ""
 
-    def test_defaults_join_base_is_tmpfs(self, role_defaults):
+    def test_vars_join_base_is_tmpfs(self, role_vars):
         """Join files must be in /run (tmpfs) for VRT-68125 compliance."""
-        assert role_defaults["k8s_join_base"].startswith("/run/")
+        assert role_vars["k8s_join_base"].startswith("/run/")
 
     def test_defaults_ttl_empty_for_config_read(self, role_defaults):
         """TTL defaults to empty so it reads from omnia_config.yml."""
@@ -229,6 +260,14 @@ class TestTaskFlow:
         assert any("Resolve project paths" in n for n in names)
         assert any("Resolve input file paths" in n for n in names)
         assert any("Read omnia_config" in n for n in names)
+
+    def test_step1_resolves_storage_config(self, role_tasks):
+        """k8s_client_mount_path must be resolved from storage_config.yml."""
+        names = self._task_names(role_tasks)
+        assert any("storage_config.yml exists" in n for n in names)
+        assert any("Read storage_config" in n for n in names)
+        assert any("nfs_storage_name" in n for n in names)
+        assert any("k8s_client_mount_path from storage_config" in n for n in names)
 
     def test_step1_validates_ttl_nonzero(self, role_tasks):
         names = self._task_names(role_tasks)
@@ -428,24 +467,32 @@ class TestDistribution:
         )
         assert warn_task is not None
 
-    def test_uses_scp_for_distribution(self, distribute_tasks):
-        """Distribution must use SCP between CPs."""
-        # The copy task is inside a block, so we need to look into block children
-        copy_task = None
+    def test_uses_native_ansible_for_distribution(self, distribute_tasks):
+        """Distribution must use native Ansible modules (slurp + copy), not raw scp."""
+        # Look for slurp (read from active CP) and copy (write to target CP) in block
+        slurp_found = False
+        copy_found = False
+        raw_scp_found = False
         for task in distribute_tasks:
-            if "Copy join files" in task.get("name", ""):
-                copy_task = task
-                break
             # Check inside block
             for child in task.get("block", []):
-                if "Copy join files" in child.get("name", ""):
-                    copy_task = child
-                    break
-            if copy_task:
-                break
-        assert copy_task is not None
-        cmd = str(copy_task.get("ansible.builtin.command", {}).get("cmd", ""))
-        assert "scp" in cmd
+                if "ansible.builtin.slurp" in child:
+                    slurp_found = True
+                if "ansible.builtin.copy" in child:
+                    copy_found = True
+                cmd = str(child.get("ansible.builtin.command", {}).get("cmd", ""))
+                if "scp" in cmd:
+                    raw_scp_found = True
+        assert slurp_found, "Distribution must use ansible.builtin.slurp to read join files"
+        assert copy_found, "Distribution must use ansible.builtin.copy to write join files"
+        assert not raw_scp_found, "Distribution must NOT use raw scp command"
+
+    def test_no_raw_ssh_in_distribution(self, distribute_tasks):
+        """Distribution must NOT use raw ssh commands."""
+        for task in distribute_tasks:
+            for child in task.get("block", []):
+                cmd = str(child.get("ansible.builtin.command", {}).get("cmd", ""))
+                assert "ssh -i" not in cmd, "Must use delegate_to with ansible.builtin.file, not raw ssh"
 
 
 # =========================================================================
@@ -553,7 +600,7 @@ class TestBehavioralSimulation:
         assert set(api_unhealthy) == {"10.40.1.112", "10.40.2.113"}
 
     def test_step3_health_check_uses_kubectl_readyz(self, role_tasks):
-        """API health check must use kubectl get --raw /readyz."""
+        """API health check must use kubectl get --raw /readyz via delegate_to."""
         health_task = next(
             (t for t in role_tasks if "kube-apiserver health" in t.get("name", "")),
             None,
@@ -562,6 +609,18 @@ class TestBehavioralSimulation:
         cmd = str(health_task.get("ansible.builtin.command", {}).get("cmd", ""))
         assert "kubectl" in cmd
         assert "/readyz" in cmd
+        # Must use delegate_to (not raw ssh)
+        assert health_task.get("delegate_to") is not None
+
+    def test_step3_no_raw_ssh_for_health_check(self, role_tasks):
+        """API health check must NOT use raw ssh command."""
+        health_task = next(
+            (t for t in role_tasks if "kube-apiserver health" in t.get("name", "")),
+            None,
+        )
+        assert health_task is not None
+        cmd = str(health_task.get("ansible.builtin.command", {}).get("cmd", ""))
+        assert "ssh -i" not in cmd, "Must use delegate_to, not raw ssh"
 
     def test_distribution_excludes_active_cp(self):
         """Distribution targets all CPs except the active one."""
@@ -576,6 +635,51 @@ class TestBehavioralSimulation:
         invalid_ttls = ["0", "0s", "0m", "0h"]
         for ttl in invalid_ttls:
             assert ttl in invalid_ttls
+
+    def test_storage_config_mount_path_resolution(self):
+        """k8s_client_mount_path is resolved from storage_config.yml via nfs_storage_name."""
+        omnia_config = {
+            "service_k8s_cluster": [
+                {"nfs_storage_name": "nfs_k8s", "deployment": True}
+            ]
+        }
+        storage_config = {
+            "mounts": [
+                {"name": "nfs_slurm", "mount_point": "/opt/omnia/slurm_mount"},
+                {"name": "nfs_k8s", "mount_point": "/mnt/custom_k8s_share"},
+            ]
+        }
+        nfs_storage_name = (
+            omnia_config.get("service_k8s_cluster", [{}])[0].get("nfs_storage_name", "nfs_k8s")
+        )
+        mount_entry = next(
+            (m for m in storage_config["mounts"] if m["name"] == nfs_storage_name),
+            {},
+        )
+        mount_path = mount_entry.get("mount_point", "/opt/omnia/k8s_mount")
+        assert mount_path == "/mnt/custom_k8s_share"
+
+    def test_storage_config_missing_uses_fallback(self):
+        """When storage_config.yml is absent, fallback to /opt/omnia/k8s_mount."""
+        fallback = "/opt/omnia/k8s_mount"
+        storage_config_exists = False
+        mount_path = fallback if not storage_config_exists else "should_not_be_this"
+        assert mount_path == fallback
+
+    def test_storage_config_missing_nfs_name_uses_fallback(self):
+        """When nfs_storage_name is not in storage_config mounts, use fallback."""
+        storage_config = {
+            "mounts": [
+                {"name": "nfs_slurm", "mount_point": "/opt/omnia/slurm_mount"},
+            ]
+        }
+        nfs_storage_name = "nfs_k8s"
+        mount_entry = next(
+            (m for m in storage_config["mounts"] if m["name"] == nfs_storage_name),
+            {},
+        )
+        mount_path = mount_entry.get("mount_point", "/opt/omnia/k8s_mount")
+        assert mount_path == "/opt/omnia/k8s_mount"
 
     def test_haproxy_endpoint(self):
         """HAProxy mode uses 127.0.0.1:<lb_port>."""

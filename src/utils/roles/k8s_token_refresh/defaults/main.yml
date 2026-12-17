@@ -13,7 +13,7 @@
 # limitations under the License.
 ---
 # ---------------------------------------------------------------------------
-# k8s_token_refresh defaults
+# k8s_token_refresh operator-overridable defaults
 # ---------------------------------------------------------------------------
 
 # Optional: force a specific control-plane IP instead of auto-detecting.
@@ -42,21 +42,3 @@ omnia_config_path: ""
 # Default: read from omnia_config.yml -> k8s_bootstrap_token_ttl.
 # Override: -e k8s_bootstrap_token_ttl=4h
 k8s_bootstrap_token_ttl: ""
-
-# Join file base directory on the control plane (tmpfs / RAM).
-k8s_join_base: "/run/omnia/join"
-
-# NFS-backed cluster state directory (for marker file checks).
-k8s_client_mount_path: "/opt/omnia/k8s_mount"
-
-# HAProxy load-balancer port (used only in haproxy mode).
-k8s_apiserver_lb_port: "16443"
-
-# kubeadm patch directory on joining nodes.
-kubeadm_patch_dir: "/etc/omnia/kubeadm-patches"
-
-# SSH key for SCP distribution between control planes.
-k8s_cp_ssh_key: "/root/.ssh/oim_rsa"
-
-# SSH connection timeout (seconds) for CP probe and distribution.
-k8s_cp_ssh_timeout: 5
